@@ -131,6 +131,17 @@ uv run python -m app.api.server
 
 See [docs/api.md](docs/api.md) for endpoint details, SSE streaming examples, optional `X-API-Key` authentication, CORS configuration, and Docker usage.
 
+## Browser Web UI
+
+A React + Vite + TypeScript Web UI lives in `web/` and connects to the FastAPI HTTP/SSE server with live token streaming, metadata-only collapsible tool trace cards, sanitized Markdown rendering, browser-local thread history, light/dark themes, and optional `sessionStorage` `X-API-Key` auth.
+
+```bash
+cd web && npm ci && npm run build
+uv run python -m app.api.server
+```
+
+Open `http://127.0.0.1:8000/`. See [docs/web-ui.md](docs/web-ui.md) for dev mode (Vite proxy), settings, security notes, and Docker usage.
+
 ## CLI Usage
 
 Start the interactive assistant:
@@ -248,6 +259,7 @@ On Linux, add `--add-host=host.docker.internal:host-gateway` to `docker run`.
 ## Documentation
 
 - [docs/api.md](docs/api.md) — FastAPI HTTP/SSE endpoints, auth, CORS, and streaming consumer guide.
+- [docs/web-ui.md](docs/web-ui.md) — React + Vite browser Web UI setup, security notes, and Docker usage.
 - [docs/architecture.md](docs/architecture.md) — component responsibilities, dependency direction, and composition root.
 - [docs/providers.md](docs/providers.md) — OpenAI-compatible provider setup and compatibility guide.
 - [docs/agent-lifecycle.md](docs/agent-lifecycle.md) — graph state transitions, routing, and termination guarantees.

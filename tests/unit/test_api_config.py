@@ -24,6 +24,8 @@ def test_api_default_settings_preserve_safe_defaults() -> None:
     assert settings.api_docs_enabled is True
     assert settings.api_max_concurrent_requests == 20
     assert settings.api_max_request_bytes == 512_000
+    assert settings.api_web_ui_enabled is True
+    assert settings.api_web_ui_dir == "web/dist"
 
 
 def test_api_cors_origins_parsing(monkeypatch: pytest.MonkeyPatch) -> None:

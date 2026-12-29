@@ -27,6 +27,15 @@ htmlcov/
 # LangGraph Studio local state
 .langgraph_api/
 
+# Web UI (React + Vite)
+web/node_modules/
+web/dist/
+web/.vite/
+web/coverage/
+web/.env
+web/.env.*
+!web/.env.example
+
 # IDE and OS
 .vscode/
 .idea/
