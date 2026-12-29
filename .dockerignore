@@ -1,0 +1,32 @@
+# Environment and secrets
+.env
+.env.*
+!.env.example
+
+# Version control
+.git
+.gitignore
+
+# Python artifacts
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+dist/
+build/
+.venv/
+
+# Tests, docs, dev files
+tests/
+docs/
+scripts/
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+.langgraph_api/
+.coverage
+htmlcov/
+README.md
+AGENTS.md
+Dockerfile
+.dockerignore
