@@ -2,14 +2,15 @@
 
 from __future__ import annotations
 
+import json
 import math
 import os
 from functools import lru_cache
-from typing import Literal
+from typing import Annotated, Literal
 from urllib.parse import urlparse
 
 from pydantic import Field, SecretStr, ValidationError, field_validator
-from pydantic_settings import BaseSettings, SettingsConfigDict
+from pydantic_settings import BaseSettings, NoDecode, SettingsConfigDict
 
 from app.core.exceptions import ConfigurationError
 
@@ -66,6 +67,16 @@ class Settings(BaseSettings):
     langsmith_api_key: SecretStr | None = None
     langsmith_project: str = Field(default="agentic-loop", min_length=1, max_length=100)
 
+    # HTTP/SSE API server (optional; unused by CLI)
+    api_host: str = Field(default="127.0.0.1", min_length=1, max_length=255)
+    api_port: int = Field(default=8000, ge=1, le=65535)
+    api_cors_origins: Annotated[list[str], NoDecode] = Field(default_factory=list)
+    api_auth_enabled: bool = False
+    api_key: SecretStr | None = None
+    api_docs_enabled: bool = True
+    api_max_concurrent_requests: int = Field(default=20, ge=1, le=1000)
+    api_max_request_bytes: int = Field(default=512_000, ge=1024, le=10_000_000)
+
     @field_validator("log_level", mode="before")
     @classmethod
     def normalize_log_level(cls, value: object) -> object:
@@ -90,13 +101,66 @@ class Settings(BaseSettings):
             return value.strip().lower()
         return value
 
-    @field_validator("llm_api_key", "langsmith_api_key", mode="before")
+    @field_validator("llm_api_key", "langsmith_api_key", "api_key", mode="before")
     @classmethod
     def empty_secret_to_none(cls, value: object) -> object:
         """Treat blank API key strings as unset."""
         if isinstance(value, str) and not value.strip():
             return None
         return value
+
+    @field_validator("api_cors_origins", mode="before")
+    @classmethod
+    def parse_cors_origins(cls, value: object) -> list[str]:
+        """Accept blank, comma-separated, or JSON-array CORS origins."""
+        if value is None:
+            return []
+        raw_items: list[object]
+        if isinstance(value, str):
+            stripped = value.strip()
+            if not stripped:
+                return []
+            if stripped.startswith("["):
+                try:
+                    parsed_json = json.loads(stripped)
+                except json.JSONDecodeError as exc:
+                    raise ValueError(
+                        "API_CORS_ORIGINS must be a JSON list of URLs or a comma-separated string."
+                    ) from exc
+                if not isinstance(parsed_json, list):
+                    raise ValueError("API_CORS_ORIGINS JSON value must be a list of origin URLs.")
+                raw_items = parsed_json
+            else:
+                raw_items = [part.strip() for part in stripped.split(",") if part.strip()]
+        elif isinstance(value, (list, tuple)):
+            raw_items = list(value)
+        else:
+            raise ValueError("API_CORS_ORIGINS must be a list or comma-separated string.")
+
+        origins: list[str] = []
+        for item in raw_items:
+            if not isinstance(item, str):
+                raise ValueError("Each entry in API_CORS_ORIGINS must be a string.")
+            cleaned = item.strip().rstrip("/")
+            if not cleaned:
+                continue
+            if cleaned == "*":
+                origins.append("*")
+                continue
+            parsed = urlparse(cleaned)
+            if (
+                parsed.scheme not in {"http", "https"}
+                or not parsed.netloc
+                or parsed.path
+                or parsed.query
+                or parsed.fragment
+            ):
+                raise ValueError(
+                    f"Invalid CORS origin '{cleaned}'. Expected scheme://host[:port] "
+                    "(for example: http://localhost:3000) or '*'."
+                )
+            origins.append(cleaned)
+        return origins
 
     @field_validator("llm_http_referer", "llm_app_title", mode="before")
     @classmethod
@@ -107,7 +171,7 @@ class Settings(BaseSettings):
             return stripped or None
         return value
 
-    @field_validator("llm_model", "app_name", "langsmith_project", mode="before")
+    @field_validator("llm_model", "app_name", "langsmith_project", "api_host", mode="before")
     @classmethod
     def strip_required_strings(cls, value: object) -> object:
         """Strip whitespace from required string settings."""
@@ -183,6 +247,17 @@ class Settings(BaseSettings):
                 ),
             )
 
+    def validate_api_security(self) -> None:
+        """Validate server auth configuration when starting the HTTP API."""
+        if self.api_auth_enabled and not (self.api_key and self.api_key.get_secret_value().strip()):
+            raise ConfigurationError(
+                "API_KEY must be set when API_AUTH_ENABLED=true.",
+                user_message=(
+                    "API authentication is enabled (API_AUTH_ENABLED=true) but API_KEY is empty. "
+                    "Set a strong API_KEY in your environment or .env file."
+                ),
+            )
+
     def secret_values(self) -> tuple[str, ...]:
         """Return configured secret values for log redaction (never logged directly)."""
         values: list[str] = []
@@ -190,6 +265,8 @@ class Settings(BaseSettings):
             values.append(self.llm_api_key.get_secret_value().strip())
         if self.langsmith_api_key and self.langsmith_api_key.get_secret_value().strip():
             values.append(self.langsmith_api_key.get_secret_value().strip())
+        if self.api_key and self.api_key.get_secret_value().strip():
+            values.append(self.api_key.get_secret_value().strip())
         return tuple(values)
 
 

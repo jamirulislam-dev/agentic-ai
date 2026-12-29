@@ -6,7 +6,7 @@
 
 | Layer | Module(s) | Responsibility |
 |---|---|---|
-| Entry points | `app/main.py`, `langgraph.json` | Interactive CLI loop and LangGraph Studio export |
+| Entry points | `app/main.py`, `app/api/`, `langgraph.json` | Interactive CLI loop, FastAPI HTTP/SSE server, and LangGraph Studio export |
 | Composition root | `app/bootstrap.py` | Loads settings, configures logging/LangSmith, creates LLM/tools/checkpointer/graph/service |
 | Service | `app/agent/service.py` | Request validation, IDs, timeouts, `invoke()` and `stream()` normalization |
 | Schemas | `app/schemas/` | Pydantic `AgentRequest`, `AgentResponse`, and discriminated `AgentEvent` union |
@@ -21,6 +21,8 @@
 ```mermaid
 flowchart LR
     CLI[app/main.py] --> Bootstrap[app/bootstrap.py]
+    API[app/api/] --> Bootstrap
+    API --> Service
     Bootstrap --> Service[app/agent/service.py]
     Bootstrap --> Graph[app/agent/graph.py]
     Bootstrap --> LLM[app/core/llm.py]

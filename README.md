@@ -33,6 +33,7 @@ flowchart TD
 | LangChain / LangChain Core | LLM and `@tool` abstractions |
 | LangChain OpenAI | OpenAI-compatible `ChatOpenAI` adapter |
 | LangGraph | Explicit `StateGraph` orchestration and `InMemorySaver` checkpointing |
+| FastAPI / Uvicorn | Optional HTTP and SSE API server entry point |
 | Pydantic / Pydantic Settings | Request/response validation and environment configuration |
 | Python Dotenv | `.env` support |
 | LangSmith | Optional tracing/observability |
@@ -52,6 +53,7 @@ agentic-loop/
 │   ├── rag/           # documented future agentic RAG extension point
 │   ├── schemas/       # Pydantic request, response, discriminated event schemas
 │   ├── bootstrap.py   # composition root / dependency injection
+│   ├── api/           # FastAPI HTTP/SSE server adapter
 │   └── main.py        # async interactive CLI
 ├── tests/
 │   ├── unit/          # config, tools, nodes, edges
@@ -118,6 +120,16 @@ OS environment variables always override values defined in `.env`.
 ### Switching Providers
 
 Switch providers by changing only `.env` variables—no code changes required. See [docs/providers.md](docs/providers.md) for OpenAI, OpenRouter, Ollama, LM Studio, and vLLM recipes plus compatibility troubleshooting.
+
+## HTTP/SSE API Server
+
+Start the FastAPI server (exposes `/health/*`, `/v1/threads`, `/v1/tools`, `/v1/chat`, and `/v1/chat/stream`):
+
+```bash
+uv run python -m app.api.server
+```
+
+See [docs/api.md](docs/api.md) for endpoint details, SSE streaming examples, optional `X-API-Key` authentication, CORS configuration, and Docker usage.
 
 ## CLI Usage
 
@@ -231,10 +243,11 @@ On Linux, add `--add-host=host.docker.internal:host-gateway` to `docker run`.
 - Memory is process-local (`InMemorySaver`) and resets on restart.
 - `search_product` uses static demonstration data.
 - RAG ingestion and vector retrieval are documented extension points (`app/rag/README.md`), not yet implemented.
-- No HTTP/REST API server is included yet; the entry point is the interactive CLI and LangGraph Studio.
+- HTTP/SSE API authentication is currently a single shared `X-API-Key` header (no per-user/tenant thread ownership yet).
 
 ## Documentation
 
+- [docs/api.md](docs/api.md) — FastAPI HTTP/SSE endpoints, auth, CORS, and streaming consumer guide.
 - [docs/architecture.md](docs/architecture.md) — component responsibilities, dependency direction, and composition root.
 - [docs/providers.md](docs/providers.md) — OpenAI-compatible provider setup and compatibility guide.
 - [docs/agent-lifecycle.md](docs/agent-lifecycle.md) — graph state transitions, routing, and termination guarantees.
@@ -245,6 +258,6 @@ On Linux, add `--add-host=host.docker.internal:host-gateway` to `docker run`.
 
 - Persistent checkpointers (`sqlite` / `postgres`) in `app/memory/checkpointer.py`.
 - Agentic RAG package (`app/rag/`) with separate embedding/vector store settings.
-- FastAPI HTTP/SSE wrapper around `AgentService`.
+- Per-user/tenant auth and distributed rate limiting/locking for multi-worker API deployments.
 - Human-in-the-loop approval interrupts for future side-effecting tools.
 - Multi-agent supervisor/sub-agent orchestration built on the same `StateGraph` conventions.

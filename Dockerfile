@@ -35,4 +35,9 @@ COPY --from=builder --chown=appuser:appuser /app/app /app/app
 
 USER appuser
 
-ENTRYPOINT ["python", "-m", "app.main"]
+EXPOSE 8000
+
+# Default remains the interactive CLI for backward compatibility.
+# Run the HTTP/SSE API server with:
+#   docker run --rm -p 8000:8000 -e API_HOST=0.0.0.0 --env-file .env agentic-loop python -m app.api.server
+CMD ["python", "-m", "app.main"]
