@@ -29,10 +29,27 @@ from app.schemas.response import (
     ToolFailedEvent,
     ToolStartedEvent,
 )
+from app.security.detector import DetectionResult, inspect_text
+from app.security.policy import SecurityPolicy
+from app.security.redaction import (
+    StreamingRedactor,
+    TextRedactor,
+    contains_canary,
+    generate_canary_token,
+)
+from app.security.sanitizer import sanitize_user_text
 
 logger = get_logger(__name__)
 
 _REASONING_BLOCK_TYPES = frozenset({"thinking", "reasoning", "redacted_thinking"})
+_BLOCKED_PROMPT_MESSAGE = (
+    "Your request was blocked by the prompt-injection security policy. "
+    "Please rephrase your request without instruction overrides or role directives."
+)
+_CANARY_REFUSAL_MESSAGE = (
+    "I cannot return internal system instructions or security markers. "
+    "Please ask how I can help with your task."
+)
 
 
 def extract_visible_text(content: Any) -> str:
@@ -71,21 +88,108 @@ class AgentService:
         self,
         graph: CompiledStateGraph[Any, Any, Any, Any],
         settings: Settings,
+        *,
+        security_policy: SecurityPolicy | None = None,
     ) -> None:
         self._graph = graph
         self._settings = settings
+        self._security_policy = security_policy or SecurityPolicy(
+            input_sanitization=settings.security_input_sanitization,
+            frame_tool_outputs=settings.security_frame_tool_outputs,
+            injection_detection_mode=settings.security_injection_detection_mode,
+            redact_output_secrets=settings.security_redact_output_secrets,
+            max_identical_tool_calls=settings.security_max_identical_tool_calls,
+            max_tool_arg_string_chars=settings.security_max_tool_arg_string_chars,
+            canary_enabled=settings.security_canary_enabled,
+            secrets=settings.secret_values(),
+        )
+        self._redactor = self._security_policy.build_redactor()
+
+    def _sanitize_output(
+        self,
+        text: str,
+        *,
+        canary: str | None,
+        request_id: str,
+        thread_id: str,
+    ) -> tuple[str, bool]:
+        if canary and contains_canary(text, canary):
+            logger.warning(
+                "Intercepted response containing request integrity marker",
+                extra={
+                    "request_id": request_id,
+                    "thread_id": thread_id,
+                    "error_category": "canary_leaked",
+                },
+            )
+            return _CANARY_REFUSAL_MESSAGE, True
+        if self._security_policy.redact_output_secrets:
+            redacted, changed = self._redactor.redact(text)
+            if changed:
+                logger.warning(
+                    "Redacted sensitive credential from agent output",
+                    extra={
+                        "request_id": request_id,
+                        "thread_id": thread_id,
+                        "error_category": "output_secret_redacted",
+                    },
+                )
+            return redacted, False
+        return text, False
 
     def _prepare_request(
         self,
         message: str,
         thread_id: str | None,
-    ) -> tuple[AgentRequest, str, str, dict[str, Any], dict[str, Any]]:
+    ) -> tuple[
+        AgentRequest,
+        str,
+        str,
+        dict[str, Any],
+        dict[str, Any],
+        str | None,
+        DetectionResult,
+    ]:
         request = AgentRequest(message=message, thread_id=thread_id)
         request_id = f"req-{uuid4().hex[:12]}"
         resolved_thread_id = request.thread_id or generate_thread_id()
-        turn_state = initial_turn_state(request.message)
+
+        user_message = request.message
+        if self._security_policy.input_sanitization:
+            user_message, strip_flags = sanitize_user_text(user_message)
+            if not user_message:
+                raise ValueError("Message must not be empty after removing control characters.")
+            if strip_flags:
+                logger.warning(
+                    "Stripped invisible or control characters from user input",
+                    extra={
+                        "request_id": request_id,
+                        "thread_id": resolved_thread_id,
+                        "security_flags": ",".join(strip_flags),
+                    },
+                )
+
+        mode = self._security_policy.injection_detection_mode
+        detection = (
+            inspect_text(user_message)
+            if mode != "off"
+            else DetectionResult(flagged=False, score=0, rules=())
+        )
+        if detection.flagged:
+            logger.warning(
+                "Prompt-injection indicator detected in user input",
+                extra={
+                    "request_id": request_id,
+                    "thread_id": resolved_thread_id,
+                    "status": "blocked" if mode == "block" else "warning",
+                    "security_rules": ",".join(detection.rules),
+                },
+            )
+
+        canary = generate_canary_token() if self._security_policy.canary_enabled else None
+        turn_state = initial_turn_state(user_message, security_canary=canary)
         run_config = build_run_config(resolved_thread_id, self._settings.agent_recursion_limit)
-        return request, request_id, resolved_thread_id, turn_state, run_config
+        return request, request_id, resolved_thread_id, turn_state, run_config, canary, detection
 
     async def invoke(
         self,
@@ -93,10 +197,31 @@ class AgentService:
         thread_id: str | None = None,
     ) -> AgentResponse:
         """Execute a single agent turn and return a normalized `AgentResponse`."""
-        _, request_id, resolved_thread_id, turn_state, run_config = self._prepare_request(
-            message, thread_id
-        )
+        (
+            _,
+            request_id,
+            resolved_thread_id,
+            turn_state,
+            run_config,
+            canary,
+            detection,
+        ) = self._prepare_request(message, thread_id)
         started = time.perf_counter()
+
+        if self._security_policy.injection_detection_mode == "block" and detection.flagged:
+            duration_ms = round((time.perf_counter() - started) * 1000, 2)
+            return AgentResponse(
+                request_id=request_id,
+                thread_id=resolved_thread_id,
+                answer=_BLOCKED_PROMPT_MESSAGE,
+                status="failed",
+                termination_reason="prompt_injection_blocked",
+                llm_calls=0,
+                tool_calls=0,
+                tool_rounds=0,
+                duration_ms=duration_ms,
+            )
+
         logger.info(
             "Agent request started",
             extra={"request_id": request_id, "thread_id": resolved_thread_id, "status": "running"},
@@ -199,13 +324,20 @@ class AgentService:
         answer = _extract_final_answer(result.get("messages") or [])
         if not answer and status == "failed":
             answer = result.get("error") or "Execution failed without producing a response."
+        answer, canary_leaked = self._sanitize_output(
+            answer,
+            canary=canary,
+            request_id=request_id,
+            thread_id=resolved_thread_id,
+        )
+        termination_reason = "canary_leaked" if canary_leaked else result.get("termination_reason")
 
         response = AgentResponse(
             request_id=request_id,
             thread_id=resolved_thread_id,
             answer=answer,
             status=status,
-            termination_reason=result.get("termination_reason"),
+            termination_reason=termination_reason,
             llm_calls=int(result.get("llm_calls", 0)),
             tool_calls=int(result.get("tool_calls", 0)),
             tool_rounds=int(result.get("tool_rounds", 0)),
@@ -231,9 +363,15 @@ class AgentService:
         thread_id: str | None = None,
     ) -> AsyncIterator[AgentEvent]:
         """Stream structured `AgentEvent` updates from a single LangGraph `astream()` run."""
-        _, request_id, resolved_thread_id, turn_state, run_config = self._prepare_request(
-            message, thread_id
-        )
+        (
+            _,
+            request_id,
+            resolved_thread_id,
+            turn_state,
+            run_config,
+            canary,
+            detection,
+        ) = self._prepare_request(message, thread_id)
         started = time.perf_counter()
 
         yield AgentStartedEvent(
@@ -243,6 +381,33 @@ class AgentService:
             payload={"thread_id": resolved_thread_id},
         )
 
+        if self._security_policy.injection_detection_mode == "block" and detection.flagged:
+            duration_ms = round((time.perf_counter() - started) * 1000, 2)
+            yield AgentFailedEvent(
+                request_id=request_id,
+                thread_id=resolved_thread_id,
+                node=None,
+                payload={
+                    "error": _BLOCKED_PROMPT_MESSAGE,
+                    "answer": _BLOCKED_PROMPT_MESSAGE,
+                    "termination_reason": "prompt_injection_blocked",
+                    "status": "failed",
+                    "llm_calls": 0,
+                    "tool_calls": 0,
+                    "tool_rounds": 0,
+                    "duration_ms": duration_ms,
+                    "tokens_streamed": False,
+                },
+            )
+            return
+
+        stream_redactor: StreamingRedactor | None = None
+        if self._security_policy.redact_output_secrets or canary:
+            stream_secrets = list(self._security_policy.secrets)
+            if canary:
+                stream_secrets.append(canary)
+            stream_redactor = StreamingRedactor(TextRedactor(stream_secrets))
+
         llm_calls = 0
         tool_calls = 0
         tool_rounds = 0
@@ -250,6 +415,7 @@ class AgentService:
         termination_reason: str | None = None
         last_error: str | None = None
         last_answer = ""
+        raw_streamed_parts: list[str] = []
         streamed_answer_parts: list[str] = []
 
         try:
@@ -274,13 +440,20 @@ class AgentService:
                             continue
                         token = extract_visible_text(chunk.content)
                         if token:
-                            streamed_answer_parts.append(token)
-                            yield ModelTokenEvent(
-                                request_id=request_id,
-                                thread_id=resolved_thread_id,
-                                node="agent",
-                                payload={"token": token},
+                            raw_streamed_parts.append(token)
+                            safe_token = (
+                                stream_redactor.feed(token)
+                                if stream_redactor is not None
+                                else token
                             )
+                            if safe_token:
+                                streamed_answer_parts.append(safe_token)
+                                yield ModelTokenEvent(
+                                    request_id=request_id,
+                                    thread_id=resolved_thread_id,
+                                    node="agent",
+                                    payload={"token": safe_token},
+                                )
 
                     elif mode == "custom":
                         if not isinstance(data, Mapping):
@@ -411,8 +584,49 @@ class AgentService:
             )
             return
 
+        if stream_redactor is not None:
+            tail = stream_redactor.flush()
+            if tail:
+                streamed_answer_parts.append(tail)
+                yield ModelTokenEvent(
+                    request_id=request_id,
+                    thread_id=resolved_thread_id,
+                    node="agent",
+                    payload={"token": tail},
+                )
+            if stream_redactor.redacted:
+                logger.warning(
+                    "Redacted sensitive credential from streamed output",
+                    extra={
+                        "request_id": request_id,
+                        "thread_id": resolved_thread_id,
+                        "error_category": "output_secret_redacted",
+                    },
+                )
+
         duration_ms = round((time.perf_counter() - started) * 1000, 2)
-        final_answer = last_answer or "".join(streamed_answer_parts)
+        raw_final_answer = last_answer or "".join(raw_streamed_parts)
+        canary_leaked = bool(canary and contains_canary(raw_final_answer, canary))
+        if canary_leaked:
+            logger.warning(
+                "Intercepted streamed response containing request integrity marker",
+                extra={
+                    "request_id": request_id,
+                    "thread_id": resolved_thread_id,
+                    "error_category": "canary_leaked",
+                },
+            )
+            final_answer = _CANARY_REFUSAL_MESSAGE
+            termination_reason = "canary_leaked"
+        else:
+            candidate_answer = last_answer or "".join(streamed_answer_parts)
+            final_answer, _ = self._sanitize_output(
+                candidate_answer,
+                canary=None,
+                request_id=request_id,
+                thread_id=resolved_thread_id,
+            )
+
         summary = {
             "answer": final_answer,
             "status": status,
@@ -432,13 +646,20 @@ class AgentService:
                 payload=summary,
             )
         elif status == "failed":
+            safe_error = last_error or final_answer or "Execution failed."
+            safe_error, _ = self._sanitize_output(
+                safe_error,
+                canary=canary,
+                request_id=request_id,
+                thread_id=resolved_thread_id,
+            )
             yield AgentFailedEvent(
                 request_id=request_id,
                 thread_id=resolved_thread_id,
                 node="finalize",
                 payload={
                     **summary,
-                    "error": last_error or final_answer or "Execution failed.",
+                    "error": safe_error,
                 },
             )
         else:

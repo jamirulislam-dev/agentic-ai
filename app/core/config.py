@@ -77,6 +77,16 @@ class Settings(BaseSettings):
     api_max_concurrent_requests: int = Field(default=20, ge=1, le=1000)
     api_max_request_bytes: int = Field(default=512_000, ge=1024, le=10_000_000)
 
+    # Prompt-injection & security guardrails (additive; preserve defaults)
+    security_input_sanitization: bool = True
+    security_frame_tool_outputs: bool = True
+    security_injection_detection_mode: Literal["off", "warn", "block"] = "warn"
+    security_redact_output_secrets: bool = True
+    security_max_identical_tool_calls: int = Field(default=3, ge=1, le=100)
+    security_max_tool_arg_string_chars: int = Field(default=10_000, ge=50, le=500_000)
+    security_allowed_tools: Annotated[list[str] | None, NoDecode] = None
+    security_canary_enabled: bool = False
+
     @field_validator("log_level", mode="before")
     @classmethod
     def normalize_log_level(cls, value: object) -> object:
@@ -100,6 +110,53 @@ class Settings(BaseSettings):
         if isinstance(value, str):
             return value.strip().lower()
         return value
+
+    @field_validator("security_injection_detection_mode", mode="before")
+    @classmethod
+    def normalize_injection_detection_mode(cls, value: object) -> object:
+        """Accept case-insensitive injection detection mode names."""
+        if isinstance(value, str):
+            return value.strip().lower()
+        return value
+
+    @field_validator("security_allowed_tools", mode="before")
+    @classmethod
+    def parse_security_allowed_tools(cls, value: object) -> list[str] | None:
+        """Accept unset/blank (allow all), comma-separated names, or JSON list of tool names."""
+        if value is None:
+            return None
+        raw_items: list[object]
+        if isinstance(value, str):
+            stripped = value.strip()
+            if not stripped:
+                return None
+            if stripped.startswith("["):
+                try:
+                    parsed_json = json.loads(stripped)
+                except json.JSONDecodeError as exc:
+                    raise ValueError(
+                        "SECURITY_ALLOWED_TOOLS must be a JSON list or comma-separated string."
+                    ) from exc
+                if not isinstance(parsed_json, list):
+                    raise ValueError(
+                        "SECURITY_ALLOWED_TOOLS JSON value must be a list of tool names."
+                    )
+                raw_items = parsed_json
+            else:
+                raw_items = [part.strip() for part in stripped.split(",") if part.strip()]
+        elif isinstance(value, (list, tuple, set, frozenset)):
+            raw_items = list(value)
+        else:
+            raise ValueError("SECURITY_ALLOWED_TOOLS must be a list or comma-separated string.")
+
+        tools: list[str] = []
+        for item in raw_items:
+            if not isinstance(item, str):
+                raise ValueError("Each entry in SECURITY_ALLOWED_TOOLS must be a string.")
+            cleaned = item.strip()
+            if cleaned and cleaned not in tools:
+                tools.append(cleaned)
+        return tools or None
 
     @field_validator("llm_api_key", "langsmith_api_key", "api_key", mode="before")
     @classmethod

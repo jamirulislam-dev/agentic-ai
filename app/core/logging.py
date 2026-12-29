@@ -3,9 +3,10 @@
 from __future__ import annotations
 
 import logging
-import re
 import sys
 from collections.abc import Sequence
+
+from app.security.redaction import SECRET_TOKEN_PATTERN
 
 _STRUCTURED_FIELDS = (
     "request_id",
@@ -18,9 +19,11 @@ _STRUCTURED_FIELDS = (
     "tool_rounds",
     "status",
     "error_category",
+    "security_flags",
+    "security_rules",
 )
 
-_TOKEN_PATTERN = re.compile(r"(?i)(sk-[a-z0-9_-]{12,}|bearer\s+[a-z0-9._~+/-]{12,})")
+_TOKEN_PATTERN = SECRET_TOKEN_PATTERN
 
 
 class SecretRedactingFilter(logging.Filter):

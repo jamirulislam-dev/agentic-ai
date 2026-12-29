@@ -19,12 +19,33 @@ from app.agent.state import AgentState, ExecutionStatus
 from app.core.config import Settings
 from app.core.exceptions import classify_llm_error
 from app.core.logging import get_logger
+from app.security.framing import build_canary_instruction, frame_untrusted_content, generate_nonce
+from app.security.policy import (
+    SecurityPolicy,
+    canonical_tool_call_signature,
+    validate_tool_arg_strings,
+)
+from app.security.redaction import TextRedactor
+from app.security.sanitizer import sanitize_tool_error_text, sanitize_untrusted_label
 
 logger = get_logger(__name__)
 
 _TRUNCATION_SUFFIX = "\n...[truncated: exceeded AGENT_MAX_TOOL_RESULT_CHARS]"
 
 NodeFn = Callable[..., Awaitable[dict[str, Any]]]
+
+
+def _default_policy(settings: Settings) -> SecurityPolicy:
+    return SecurityPolicy(
+        input_sanitization=settings.security_input_sanitization,
+        frame_tool_outputs=settings.security_frame_tool_outputs,
+        injection_detection_mode=settings.security_injection_detection_mode,
+        redact_output_secrets=settings.security_redact_output_secrets,
+        max_identical_tool_calls=settings.security_max_identical_tool_calls,
+        max_tool_arg_string_chars=settings.security_max_tool_arg_string_chars,
+        canary_enabled=settings.security_canary_enabled,
+        secrets=settings.secret_values(),
+    )
 
 
 def _ensure_tool_node_config(config: RunnableConfig | None) -> RunnableConfig:
@@ -73,23 +94,73 @@ def truncate_tool_content(content: Any, max_chars: int) -> tuple[Any, bool]:
     return text[:keep] + _TRUNCATION_SUFFIX, True
 
 
-def _format_tool_error(exc: Exception) -> str:
+def _format_tool_error(exc: Exception, redactor: TextRedactor | None = None) -> str:
     """Format tool execution exceptions into safe, concise messages for the model."""
-    return f"Tool execution failed ({type(exc).__name__}): {exc}"
+    safe_detail = sanitize_tool_error_text(str(exc))
+    if redactor is not None:
+        safe_detail = redactor.redact_text(safe_detail)
+    return f"Tool execution failed ({type(exc).__name__}): {safe_detail}"
 
 
 def _build_denial_message(
     tool_call_id: str,
     tool_name: str,
     reason: str,
+    redactor: TextRedactor | None = None,
 ) -> ToolMessage:
     """Create a structured error ToolMessage for a tool call that was not executed."""
+    safe_name = sanitize_untrusted_label(tool_name, max_chars=64, fallback="unknown_tool")
+    safe_reason = sanitize_tool_error_text(reason, max_chars=300)
+    if redactor is not None:
+        safe_reason = redactor.redact_text(safe_reason)
     return ToolMessage(
-        content=f"Tool '{tool_name}' was not executed: {reason}",
+        content=f"Tool '{safe_name}' was not executed: {safe_reason}",
         tool_call_id=tool_call_id,
-        name=tool_name or "unknown_tool",
+        name=safe_name,
         status="error",
     )
+
+
+def _project_messages_for_model(
+    messages: Sequence[BaseMessage],
+    policy: SecurityPolicy,
+    settings: Settings,
+    redactor: TextRedactor,
+) -> list[BaseMessage]:
+    """Project state messages for LLM invocation without mutating checkpointed state.
+
+    When `policy.frame_tool_outputs` is enabled, every `ToolMessage` (including
+    historical turns loaded from memory) is wrapped in a fresh nonce-delimited
+    `<untrusted_tool_data>` envelope with embedded delimiter tags escaped.
+    """
+    if not policy.frame_tool_outputs and not policy.redact_output_secrets:
+        return list(messages)
+
+    nonce = generate_nonce() if policy.frame_tool_outputs else ""
+    projected: list[BaseMessage] = []
+    for msg in messages:
+        if not isinstance(msg, ToolMessage):
+            projected.append(msg)
+            continue
+
+        content: Any = msg.content
+        if policy.redact_output_secrets and isinstance(content, str):
+            content = redactor.redact_text(content)
+
+        if policy.frame_tool_outputs:
+            framed = frame_untrusted_content(
+                content,
+                tool_name=msg.name or "unknown_tool",
+                tool_call_id=msg.tool_call_id or "unknown_call",
+                nonce=nonce,
+                max_chars=settings.agent_max_tool_result_chars + 256,
+            )
+            projected.append(msg.model_copy(update={"content": framed}))
+        elif content is not msg.content:
+            projected.append(msg.model_copy(update={"content": content}))
+        else:
+            projected.append(msg)
+    return projected
 
 
 def _find_unresolved_tool_calls(messages: Sequence[BaseMessage]) -> list[dict[str, Any]]:
@@ -131,10 +202,13 @@ def create_agent_node(
     settings: Settings,
     *,
     system_prompt: str = SYSTEM_PROMPT,
+    security_policy: SecurityPolicy | None = None,
 ) -> NodeFn:
     """Construct the async LLM invocation node with tools bound once at build time."""
     tool_list = list(tools)
     bound_llm = llm.bind_tools(tool_list) if tool_list else llm
+    policy = security_policy or _default_policy(settings)
+    redactor = policy.build_redactor()
 
     async def agent_node(state: AgentState) -> dict[str, Any]:
         current_llm_calls = state.get("llm_calls", 0)
@@ -149,9 +223,20 @@ def create_agent_node(
                 "termination_reason": reason,
             }
 
+        effective_system_prompt = system_prompt
+        canary = state.get("security_canary")
+        if policy.canary_enabled and canary:
+            effective_system_prompt = system_prompt + build_canary_instruction(canary)
+
+        projected_messages = _project_messages_for_model(
+            state["messages"],
+            policy,
+            settings,
+            redactor,
+        )
         model_messages: list[BaseMessage] = [
-            SystemMessage(content=system_prompt),
-            *state["messages"],
+            SystemMessage(content=effective_system_prompt),
+            *projected_messages,
         ]
 
         started = time.perf_counter()
@@ -224,21 +309,34 @@ def create_tools_node(
     settings: Settings,
     *,
     allowed_tool_names: frozenset[str] | None = None,
+    security_policy: SecurityPolicy | None = None,
 ) -> NodeFn:
     """Construct the tool execution node wrapping LangGraph's ToolNode with safeguards.
 
     Enforces tool permissions, unknown tool rejection, malformed argument handling,
-    per-call and per-round budgets, and tool-result truncation while preserving every
-    `tool_call_id`.
+    argument size limits, outbound secret checks, repeated-call oscillation limits,
+    optional HITL approval hooks, per-call and per-round budgets, secret redaction,
+    and tool-result truncation while preserving every `tool_call_id`.
     """
     tool_list = list(tools)
     tool_map = {tool.name: tool for tool in tool_list}
+    policy = security_policy or _default_policy(settings)
+    redactor = policy.build_redactor()
+    configured_allowed = (
+        allowed_tool_names if allowed_tool_names is not None else policy.allowed_tools
+    )
+    if allowed_tool_names is not None and policy.allowed_tools is not None:
+        configured_allowed = allowed_tool_names & policy.allowed_tools
     permitted = (
         frozenset(tool_map.keys())
-        if allowed_tool_names is None
-        else frozenset(tool_map.keys()) & allowed_tool_names
+        if configured_allowed is None
+        else frozenset(tool_map.keys()) & configured_allowed
     )
-    inner_tool_node = ToolNode(tool_list, handle_tool_errors=_format_tool_error)
+
+    def _error_formatter(exc: Exception) -> str:
+        return _format_tool_error(exc, redactor if policy.redact_output_secrets else None)
+
+    inner_tool_node = ToolNode(tool_list, handle_tool_errors=_error_formatter)
 
     async def tools_node(
         state: AgentState,
@@ -256,12 +354,19 @@ def create_tools_node(
         requested_calls, invalid_calls = get_pending_tool_calls(last_ai)
         current_calls = state.get("tool_calls", 0)
         current_rounds = state.get("tool_rounds", 0)
+        call_counts: dict[str, int] = dict(state.get("tool_call_counts") or {})
+        active_redactor = redactor if policy.redact_output_secrets else None
 
         # Round-level safeguard before executing any tool in this batch.
         if current_rounds >= settings.agent_max_tool_rounds:
             reason = f"max_tool_rounds_reached ({settings.agent_max_tool_rounds})"
             denials = [
-                _build_denial_message(tc.get("id") or f"denied-{i}", tc.get("name", ""), reason)
+                _build_denial_message(
+                    tc.get("id") or f"denied-{i}",
+                    tc.get("name", ""),
+                    reason,
+                    active_redactor,
+                )
                 for i, tc in enumerate(requested_calls)
             ]
             for i, bad in enumerate(invalid_calls):
@@ -270,6 +375,7 @@ def create_tools_node(
                         bad.get("id") or f"invalid-{i}",
                         bad.get("name") or "unknown_tool",
                         reason,
+                        active_redactor,
                     )
                 )
             logger.warning(
@@ -291,19 +397,24 @@ def create_tools_node(
             bad_id = bad.get("id") or f"invalid-{current_rounds}-{i}"
             bad_name = bad.get("name") or "unknown_tool"
             bad_error = bad.get("error") or "malformed tool call arguments"
-            msg = _build_denial_message(bad_id, bad_name, f"invalid arguments ({bad_error})")
+            msg = _build_denial_message(
+                bad_id,
+                bad_name,
+                f"invalid arguments ({bad_error})",
+                active_redactor,
+            )
             result_messages.append(msg)
             _emit_custom_event(
                 {
                     "event_type": "tool_failed",
                     "node": "tools",
-                    "tool": bad_name,
+                    "tool": msg.name,
                     "tool_call_id": bad_id,
                     "error": "invalid_arguments",
                 }
             )
 
-        # Validate permissions, existence, argument shape, and per-call budget.
+        # Validate permissions, existence, argument shape, security policy, and per-call budget.
         for i, tc in enumerate(requested_calls):
             tc_id = tc.get("id") or f"call-{current_rounds}-{i}"
             tc_name = tc.get("name")
@@ -314,13 +425,14 @@ def create_tools_node(
                     tc_id,
                     str(tc_name or "unknown_tool"),
                     f"unknown tool '{tc_name}' (available: {', '.join(sorted(permitted)) or 'none'})",
+                    active_redactor,
                 )
                 result_messages.append(msg)
                 _emit_custom_event(
                     {
                         "event_type": "tool_failed",
                         "node": "tools",
-                        "tool": str(tc_name or "unknown_tool"),
+                        "tool": msg.name,
                         "tool_call_id": tc_id,
                         "error": "unknown_tool",
                     }
@@ -328,7 +440,9 @@ def create_tools_node(
                 continue
 
             if tc_name not in permitted:
-                msg = _build_denial_message(tc_id, tc_name, "tool is not permitted")
+                msg = _build_denial_message(
+                    tc_id, tc_name, "tool is not permitted", active_redactor
+                )
                 result_messages.append(msg)
                 _emit_custom_event(
                     {
@@ -346,6 +460,7 @@ def create_tools_node(
                     tc_id,
                     tc_name,
                     "tool arguments must be a structured JSON object",
+                    active_redactor,
                 )
                 result_messages.append(msg)
                 _emit_custom_event(
@@ -359,9 +474,106 @@ def create_tools_node(
                 )
                 continue
 
+            arg_error = validate_tool_arg_strings(
+                tc_args,
+                max_string_chars=policy.max_tool_arg_string_chars,
+            )
+            if arg_error is not None:
+                msg = _build_denial_message(tc_id, tc_name, arg_error, active_redactor)
+                result_messages.append(msg)
+                _emit_custom_event(
+                    {
+                        "event_type": "tool_failed",
+                        "node": "tools",
+                        "tool": tc_name,
+                        "tool_call_id": tc_id,
+                        "error": "invalid_arguments",
+                    }
+                )
+                continue
+
+            if redactor.contains_secret_in_value(tc_args):
+                logger.warning(
+                    "Blocked tool call containing secret-like argument",
+                    extra={
+                        "node": "tools",
+                        "tool": tc_name,
+                        "error_category": "secret_exfiltration_blocked",
+                    },
+                )
+                msg = _build_denial_message(
+                    tc_id,
+                    tc_name,
+                    "tool arguments appear to contain sensitive credentials",
+                    active_redactor,
+                )
+                result_messages.append(msg)
+                _emit_custom_event(
+                    {
+                        "event_type": "tool_failed",
+                        "node": "tools",
+                        "tool": tc_name,
+                        "tool_call_id": tc_id,
+                        "error": "secret_exfiltration_blocked",
+                    }
+                )
+                continue
+
+            if policy.approval_hook is not None:
+                approved, denial_reason = policy.approval_hook(tc_name, tc_args)
+                if not approved:
+                    msg = _build_denial_message(
+                        tc_id,
+                        tc_name,
+                        denial_reason or "tool call denied by approval policy",
+                        active_redactor,
+                    )
+                    result_messages.append(msg)
+                    _emit_custom_event(
+                        {
+                            "event_type": "tool_failed",
+                            "node": "tools",
+                            "tool": tc_name,
+                            "tool_call_id": tc_id,
+                            "error": "approval_denied",
+                        }
+                    )
+                    continue
+
+            signature = canonical_tool_call_signature(tc_name, tc_args)
+            seen_count = call_counts.get(signature, 0)
+            if seen_count >= policy.max_identical_tool_calls:
+                limit_reason = (
+                    f"max_identical_tool_calls_reached ({policy.max_identical_tool_calls})"
+                )
+                logger.warning(
+                    "Blocked repeated identical tool call",
+                    extra={
+                        "node": "tools",
+                        "tool": tc_name,
+                        "status": "limit_reached",
+                        "error_category": "repeated_tool_call_blocked",
+                    },
+                )
+                result_messages.append(
+                    _build_denial_message(tc_id, tc_name, limit_reason, active_redactor)
+                )
+                _emit_custom_event(
+                    {
+                        "event_type": "tool_failed",
+                        "node": "tools",
+                        "tool": tc_name,
+                        "tool_call_id": tc_id,
+                        "error": "repeated_tool_call_blocked",
+                    }
+                )
+                continue
+
             if current_calls + len(allowed_calls) >= settings.agent_max_tool_calls:
                 limit_reason = f"max_tool_calls_reached ({settings.agent_max_tool_calls})"
-                result_messages.append(_build_denial_message(tc_id, tc_name, limit_reason))
+                result_messages.append(
+                    _build_denial_message(tc_id, tc_name, limit_reason, active_redactor)
+                )
                 _emit_custom_event(
                     {
                         "event_type": "tool_failed",
@@ -373,6 +585,7 @@ def create_tools_node(
                 )
                 continue
 
+            call_counts[signature] = seen_count + 1
             allowed_calls.append({"id": tc_id, "name": tc_name, "args": tc_args})
 
         executed_count = 0
@@ -405,6 +618,7 @@ def create_tools_node(
                         tc["id"],
                         tc["name"],
                         f"unexpected execution failure ({type(exc).__name__})",
+                        active_redactor,
                     )
                     for tc in allowed_calls
                 ]
@@ -419,8 +633,11 @@ def create_tools_node(
                 bounded_content, was_truncated = truncate_tool_content(
                     msg.content, settings.agent_max_tool_result_chars
                 )
-                if was_truncated:
-                    msg = msg.model_copy(update={"content": bounded_content})
+                updated_content = bounded_content
+                if policy.redact_output_secrets and isinstance(updated_content, str):
+                    updated_content = redactor.redact_text(updated_content)
+                if was_truncated or updated_content is not msg.content:
+                    msg = msg.model_copy(update={"content": updated_content})
                 result_messages.append(msg)
 
                 is_error = getattr(msg, "status", None) == "error" or (
@@ -457,6 +674,7 @@ def create_tools_node(
                         tc_id,
                         str(tc.get("name") or "unknown_tool"),
                         "no result returned by tool runner",
+                        active_redactor,
                     )
                 )
 
@@ -466,6 +684,7 @@ def create_tools_node(
             "messages": result_messages,
             "tool_calls": next_calls,
             "tool_rounds": next_rounds,
+            "tool_call_counts": call_counts,
             "status": status,
             "termination_reason": limit_reason,
         }

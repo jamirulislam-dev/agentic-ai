@@ -14,6 +14,7 @@
 | Tools | `app/tools/` | Read-only `@tool` implementations and `ToolRegistry` |
 | Memory | `app/memory/checkpointer.py` | Checkpointer factory (`InMemorySaver`) and thread config helpers |
 | Core | `app/core/` | Settings, structured logging with secret redaction, error hierarchy, `ChatOpenAI` factory |
+| Security | `app/security/` | Pure stdlib prompt-injection guardrails: input sanitization, untrusted-data framing, heuristic detector, secret/canary redaction, tool policy & HITL hook seam |
 | Future RAG | `app/rag/` | Documented extension point for offline ingestion and online semantic retrieval |
 
 ## Dependency Direction

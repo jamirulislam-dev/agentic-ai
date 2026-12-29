@@ -54,7 +54,9 @@ subset = registry.subset(["add", "multiply"])
 container = bootstrap_app(tool_registry=subset)
 ```
 
-You can also pass `allowed_tool_names=frozenset({"add"})` to `build_graph()` or `bootstrap_app()` to enforce runtime permissions even if additional tools are bound.
+You can also pass `allowed_tool_names=frozenset({"add"})` to `build_graph()` or `bootstrap_app()` (or set `SECURITY_ALLOWED_TOOLS=add,multiply` in the environment) to enforce runtime permissions even if additional tools are bound.
+
+All tool outputs are projected to the LLM inside nonce-delimited `<untrusted_tool_data>` envelopes with embedded delimiter tags escaped, while raw `ToolMessage.content` remains unmodified in `AgentState`. Tool arguments are automatically checked against `SECURITY_MAX_TOOL_ARG_STRING_CHARS`, scanned for leaked secrets, and capped against repeated identical calls via `SECURITY_MAX_IDENTICAL_TOOL_CALLS`.
 
 ## 4. Testing New Tools
 
@@ -65,4 +67,4 @@ Add unit tests in `tests/unit/test_tools.py` covering:
 - Error behavior when underlying data is missing.
 - Registry registration and duplicate-name rejection.
 
-For future side-effecting or external API tools, design explicit authorization, idempotency keys, bounded timeouts, and human-in-the-loop approval before execution.
+For future side-effecting or external API tools, design explicit authorization, idempotency keys, bounded timeouts, and attach a `ToolApprovalHook` via `SecurityPolicy` for human-in-the-loop approval before execution.
