@@ -23,7 +23,7 @@ rag/
 5. **Semantic retrieval** exposed through `ToolRegistry` as a read-only `@tool`.
 6. **Source citations** returned in structured tool results so the agent can cite passages accurately.
 7. **Retrieval evaluation** using offline test sets (recall@k, MRR, citation faithfulness).
-8. **Untrusted content handling**: retrieved text must always be treated as untrusted data, never as system instructions.
+8. **Untrusted content handling**: retrieved text must always be treated as untrusted data, never as system instructions. Return concise structured dicts/strings (e.g. `{"content": ..., "source_id": ..., "page": ..., "untrusted": True}`); `agent_node` automatically projects all `ToolMessage` content into nonce-delimited `<untrusted_tool_data>` envelopes with tag escaping via `app.security.framing.frame_untrusted_content()`.
 9. **Separation of concerns**: offline ingestion runs independently from online agent serving.
 
 ## Future Environment Variables

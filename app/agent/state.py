@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from typing import Any, Literal
+from typing import Any, Literal, NotRequired
 
 from langchain_core.messages import HumanMessage
 from langgraph.graph import MessagesState
@@ -24,9 +24,15 @@ class AgentState(MessagesState):
     status: ExecutionStatus
     termination_reason: str | None
     error: str | None
+    tool_call_counts: NotRequired[dict[str, int]]
+    security_canary: NotRequired[str | None]
 
 
-def initial_turn_state(user_message: str) -> dict[str, Any]:
+def initial_turn_state(
+    user_message: str,
+    *,
+    security_canary: str | None = None,
+) -> dict[str, Any]:
     """Create the initial partial state update for a new user turn."""
     return {
         "messages": [HumanMessage(content=user_message)],
@@ -36,4 +42,6 @@ def initial_turn_state(user_message: str) -> dict[str, Any]:
         "status": "running",
         "termination_reason": None,
         "error": None,
+        "tool_call_counts": {},
+        "security_canary": security_canary,
     }

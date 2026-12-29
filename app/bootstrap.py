@@ -9,12 +9,13 @@ from langchain_core.language_models import BaseChatModel
 from langgraph.checkpoint.base import BaseCheckpointSaver
 from langgraph.graph.state import CompiledStateGraph
 
-from app.agent.graph import build_graph
+from app.agent.graph import build_graph, build_security_policy
 from app.agent.service import AgentService
 from app.core.config import Settings, configure_langsmith, get_settings
 from app.core.llm import create_llm
 from app.core.logging import configure_logging
 from app.memory.checkpointer import create_checkpointer
+from app.security.policy import SecurityPolicy
 from app.tools.registry import ToolRegistry, create_default_registry
 
 
@@ -28,6 +29,7 @@ class ApplicationContainer:
     checkpointer: BaseCheckpointSaver[Any] | None
     graph: CompiledStateGraph[Any, Any, Any, Any]
     service: AgentService
+    security_policy: SecurityPolicy | None = None
 
 
 def bootstrap_app(
@@ -39,6 +41,7 @@ def bootstrap_app(
     use_default_checkpointer: bool = True,
     configure_observability: bool = True,
     allowed_tool_names: frozenset[str] | None = None,
+    security_policy: SecurityPolicy | None = None,
 ) -> ApplicationContainer:
     """Initialize settings, logging, LLM, tools, checkpointer, graph, and service.
 
@@ -55,6 +58,12 @@ def bootstrap_app(
 
     resolved_llm = llm if llm is not None else create_llm(resolved_settings)
     resolved_registry = tool_registry if tool_registry is not None else create_default_registry()
+    resolved_tools = resolved_registry.list_tools()
+    resolved_policy = security_policy or build_security_policy(
+        resolved_settings,
+        registered_tool_names=[tool.name for tool in resolved_tools],
+        explicit_allowed_tool_names=allowed_tool_names,
+    )
     resolved_checkpointer = (
         checkpointer
         if checkpointer is not None
@@ -62,12 +71,13 @@ def bootstrap_app(
     )
     graph = build_graph(
         resolved_llm,
-        resolved_registry.list_tools(),
+        resolved_tools,
         resolved_settings,
         checkpointer=resolved_checkpointer,
         allowed_tool_names=allowed_tool_names,
+        security_policy=resolved_policy,
     )
-    service = AgentService(graph, resolved_settings)
+    service = AgentService(graph, resolved_settings, security_policy=resolved_policy)
 
     return ApplicationContainer(
         settings=resolved_settings,
@@ -76,4 +86,5 @@ def bootstrap_app(
         checkpointer=resolved_checkpointer,
         graph=graph,
         service=service,
+        security_policy=resolved_policy,
     )

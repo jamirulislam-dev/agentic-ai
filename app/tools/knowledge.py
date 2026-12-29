@@ -10,6 +10,8 @@ from typing import Any
 
 from langchain_core.tools import BaseTool, tool
 
+from app.security.sanitizer import sanitize_untrusted_label
+
 PRODUCTS: dict[str, dict[str, int]] = {
     "laptop": {
         "price": 55000,
@@ -35,16 +37,16 @@ def search_product(product_name: str) -> dict[str, Any]:
     if not isinstance(product_name, str):
         return {
             "found": False,
-            "query": str(product_name),
+            "query": sanitize_untrusted_label(product_name, max_chars=80, fallback=""),
             "error": "product_name must be a non-empty string.",
             "available_products": sorted(PRODUCTS.keys()),
         }
 
-    normalized = product_name.strip().lower()
+    normalized = sanitize_untrusted_label(product_name, max_chars=80, fallback="").lower()
     if not normalized:
         return {
             "found": False,
-            "query": product_name,
+            "query": "",
             "error": "product_name must not be empty.",
             "available_products": sorted(PRODUCTS.keys()),
         }

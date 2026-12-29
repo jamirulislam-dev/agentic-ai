@@ -92,7 +92,7 @@ curl -s -X POST http://127.0.0.1:8000/v1/chat \
 }
 ```
 
-Agent-level terminal states (`completed`, `limit_reached`, `failed`, including `agent_timeout`) return HTTP `200 OK` with the outcome carried in `status` and `termination_reason`.
+Agent-level terminal states (`completed`, `limit_reached`, `failed`, including `agent_timeout` and `prompt_injection_blocked` when `SECURITY_INJECTION_DETECTION_MODE=block`) return HTTP `200 OK` with the outcome carried in `status` and `termination_reason`.
 
 ### Streaming chat (`POST /v1/chat/stream`)
 
