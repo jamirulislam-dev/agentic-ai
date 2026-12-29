@@ -40,6 +40,8 @@ All API variables are optional and preserve existing defaults when unset:
 | `API_DOCS_ENABLED` | `true` | Serve `/docs`, `/redoc`, and `/openapi.json` |
 | `API_MAX_CONCURRENT_REQUESTS` | `20` | Max simultaneous in-flight API turns |
 | `API_MAX_REQUEST_BYTES` | `512000` | Max request body size in bytes |
+| `API_WEB_UI_ENABLED` | `true` | Serve built Web UI from `API_WEB_UI_DIR` when `index.html` exists |
+| `API_WEB_UI_DIR` | `web/dist` | Path to built static SPA directory |
 
 When `API_CORS_ORIGINS` contains explicit origins (for example `http://localhost:3000,https://app.example.com`), `allow_credentials` is enabled. If `*` is configured, `allow_credentials` is automatically disabled.
 

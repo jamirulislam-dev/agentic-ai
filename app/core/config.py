@@ -76,6 +76,8 @@ class Settings(BaseSettings):
     api_docs_enabled: bool = True
     api_max_concurrent_requests: int = Field(default=20, ge=1, le=1000)
     api_max_request_bytes: int = Field(default=512_000, ge=1024, le=10_000_000)
+    api_web_ui_enabled: bool = True
+    api_web_ui_dir: str = Field(default="web/dist", min_length=1, max_length=500)
 
     # Prompt-injection & security guardrails (additive; preserve defaults)
     security_input_sanitization: bool = True
@@ -228,7 +230,14 @@ class Settings(BaseSettings):
             return stripped or None
         return value
 
-    @field_validator("llm_model", "app_name", "langsmith_project", "api_host", mode="before")
+    @field_validator(
+        "llm_model",
+        "app_name",
+        "langsmith_project",
+        "api_host",
+        "api_web_ui_dir",
+        mode="before",
+    )
     @classmethod
     def strip_required_strings(cls, value: object) -> object:
         """Strip whitespace from required string settings."""

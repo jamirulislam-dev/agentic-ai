@@ -11,6 +11,7 @@ from app.api.concurrency import ConcurrencyCoordinator
 from app.api.errors import register_exception_handlers
 from app.api.middleware import RequestContextMiddleware, configure_cors
 from app.api.routes import chat, health, meta, threads
+from app.api.static import mount_web_ui
 from app.bootstrap import ApplicationContainer, bootstrap_app
 from app.core.config import Settings, get_settings
 from app.core.logging import get_logger
@@ -89,5 +90,6 @@ def create_app(
     app.include_router(threads.router)
     app.include_router(meta.router)
     app.include_router(chat.router)
+    mount_web_ui(app, resolved_settings)
 
     return app

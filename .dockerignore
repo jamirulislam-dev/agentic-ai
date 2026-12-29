@@ -20,6 +20,9 @@ build/
 tests/
 docs/
 scripts/
+web/node_modules/
+web/.vite/
+web/coverage/
 .pytest_cache/
 .ruff_cache/
 .mypy_cache/

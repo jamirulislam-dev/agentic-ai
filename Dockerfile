@@ -1,5 +1,13 @@
 # syntax=docker/dockerfile:1
 
+FROM node:22-alpine AS web-builder
+
+WORKDIR /web
+COPY web/package.json web/package-lock.json ./
+RUN npm ci
+COPY web/ ./
+RUN npm run build
+
 FROM python:3.12-slim AS builder
 
 ENV PYTHONDONTWRITEBYTECODE=1 \
@@ -32,12 +40,13 @@ WORKDIR /app
 
 COPY --from=builder --chown=appuser:appuser /app/.venv /app/.venv
 COPY --from=builder --chown=appuser:appuser /app/app /app/app
+COPY --from=web-builder --chown=appuser:appuser /web/dist /app/web/dist
 
 USER appuser
 
 EXPOSE 8000
 
 # Default remains the interactive CLI for backward compatibility.
-# Run the HTTP/SSE API server with:
+# Run the HTTP/SSE API server + built Web UI with:
 #   docker run --rm -p 8000:8000 -e API_HOST=0.0.0.0 --env-file .env agentic-loop python -m app.api.server
 CMD ["python", "-m", "app.main"]
